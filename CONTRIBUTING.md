@@ -5,13 +5,18 @@ Thank you for your interest in contributing! This guide covers development setup
 ## Prerequisites
 
 - **.NET 10.0 SDK**
-- A working **Dalamud** development environment (XIVLauncher or XIV on Mac)
+- A working **Dalamud** development environment (XIVLauncher, XIV on Mac, or XIVLauncher.Core on Linux)
 - **Git**
 
-The project targets `net10.0-windows` and references Dalamud API level 15. The Dalamud library path is resolved automatically from the csproj based on your OS:
+The project targets `net10.0-windows` and references Dalamud API level 15. It builds on Windows, macOS and Linux. The Dalamud library path is resolved automatically from the csproj based on your OS:
 
 - **Windows**: `%APPDATA%\XIVLauncher\addon\Hooks\dev\`
 - **macOS**: `~/Library/Application Support/XIV on Mac/dalamud/Hooks/dev/`
+- **Linux**: `~/.xlcore/dalamud/Hooks/dev/`
+
+If yours is elsewhere, set `DALAMUD_HOME` or pass `-p:DalamudLibPath=/path/to/Hooks/dev/` to `dotnet build`. Launch the game once with Dalamud first so it downloads these libraries.
+
+`make build` deploys to a per-OS plugin directory (see `make info`). Override it with `make build PLUGIN_DIR=/path/to/your/dev/plugin/folder`, and add that folder as a dev plugin location in Dalamud's settings if it isn't one already.
 
 ## Getting Started
 
@@ -58,31 +63,27 @@ AutomarketPro/
 
 ## Release Workflow
 
-Follow these steps in order to avoid version mismatches:
+The release tag is the single source of truth for the version: tag `vX.Y.Z` means `AssemblyVersion` `X.Y.Z.0` everywhere. Requires `jq` and `zip`.
 
-1. **Bump `AutomarketPro.json`** — update `AssemblyVersion` manually (the Makefile only auto-bumps `repo.json`):
-   ```json
-   "AssemblyVersion": "1.0.0.X"
-   ```
-
-2. **Build a Release binary:**
+1. **Package** — one command sets the version and builds:
    ```bash
-   dotnet build -c Debug
+   make package RELEASE_TAG=vX.Y.Z
    ```
+   This runs `scripts/set-version.sh`, which writes `X.Y.Z.0` to `AutomarketPro.json`, `AutomarketPro.yaml` and `repo.json`, and points `repo.json`'s download links at the `vX.Y.Z` release with a fresh `LastUpdate`. It then builds a **Release** binary (the DLL is stamped with the same version, read from `AutomarketPro.json`) and writes `dist/AutomarketPro.zip`.
 
-3. **Package with the release tag** — this also auto-increments `repo.json` AssemblyVersion, updates the timestamp, and sets the download URLs:
-   ```bash
-   make package RELEASE_TAG=v1.X.Y
-   ```
+   It refuses to run if the tag is missing, isn't `vX.Y.Z`, already exists, or isn't higher than the current version (Dalamud only offers updates when the version goes up).
 
-4. **Commit and push everything** (source changes + both json files + `dist/` is gitignored):
+2. **Commit, tag and push:**
    ```bash
-   git add .
+   git add AutomarketPro.json AutomarketPro.yaml repo.json
    git commit -m "release vX.Y.Z"
-   git push
+   git tag vX.Y.Z
+   git push && git push --tags
    ```
 
-5. **Create a GitHub Release** tagged `v1.X.Y` and upload `dist/AutomarketPro.zip`.
+3. **Create a GitHub Release** for tag `vX.Y.Z` and upload `dist/AutomarketPro.zip` (`dist/` is gitignored). The asset must be named `AutomarketPro.zip` to match the download links.
+
+Never edit `AssemblyVersion` by hand. To fix a botched release, cut a new patch version instead.
 
 Dalamud detects updates via the `AssemblyVersion` in `repo.json`, which is hosted at:
 ```
@@ -90,6 +91,20 @@ https://raw.githubusercontent.com/bimilbimil/AutomarketPro/main/repo.json
 ```
 
 ## Testing
+
+### Unit tests
+
+Pricing and profit decisions live in Dalamud-free files under `Core/` (`PriceMath.cs`, `Profitability.cs`). The test project compiles those files directly, so the tests run anywhere without the game or Dalamud:
+
+```bash
+dotnet test tests/AutomarketPro.Tests
+```
+
+When you change list/vendor/reprice logic, put the decision in `Core/` and add a test for it. Keep Dalamud and FFXIVClientStructs types out of those files.
+
+CI (`.github/workflows/build.yml`) runs the tests and a Release build of the plugin, against the latest Dalamud dev libraries, on every push and pull request to `main`.
+
+### In-game testing
 
 Enable **Debug Logs** in the plugin Settings tab. All automation output appears in the **Debug** tab in real time. Useful areas to watch:
 

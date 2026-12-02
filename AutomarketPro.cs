@@ -60,11 +60,9 @@ namespace AutomarketPro
             }
         }
         
+        // Errors and warnings are always logged; only routine Info messages depend on DebugLogsEnabled.
         private void LogError(string message, Exception? ex = null)
         {
-            if (!Configuration?.DebugLogsEnabled ?? false)
-                return;
-                
             try
             {
                 if (PluginLog != null)
@@ -80,9 +78,6 @@ namespace AutomarketPro
         
         private void LogWarning(string message)
         {
-            if (!Configuration?.DebugLogsEnabled ?? false)
-                return;
-                
             try
             {
                 if (PluginLog != null)
@@ -132,8 +127,8 @@ namespace AutomarketPro
         {
             try
             {
-                // Validate input
-                if (string.IsNullOrEmpty(message))
+                // Validate input (and stay quiet while unloading)
+                if (IsDisposing || string.IsNullOrEmpty(message))
                 {
                     return;
                 }
@@ -208,6 +203,12 @@ namespace AutomarketPro
         [PluginService] public IPluginLog PluginLog { get; private set; } = null!;
         
         public Configuration Configuration { get; private set; } = null!;
+        
+        /// <summary>
+        /// Set at the start of Dispose. Background work still unwinding checks this before touching game
+        /// memory or ECommons, which may already be torn down.
+        /// </summary>
+        public volatile bool IsDisposing;
         private WindowSystem WindowSystem = new("AutoMarketPro");
         public MainWindow MainWindow { get; private set; } = null!;
         private MarketScanner Scanner { get; set; } = null!;
@@ -260,12 +261,12 @@ namespace AutomarketPro
                 return;
             }
             
-            Framework.Update += Tick;
-            
             try
             {
                 Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
                 Configuration.Initialize(PluginInterface);
+                if (Configuration.Sanitize())
+                    Configuration.Save();
                 
                 if (Scanner == null)
                 {
@@ -318,6 +319,12 @@ namespace AutomarketPro
                 {
                 }
                 
+                // Register the per-frame handler only once initialization has fully succeeded.
+                // (It used to be added before the try, so a failed attempt retried next frame and
+                // added it again - each Talk dialog then got clicked several times.)
+                Framework.Update -= Tick;
+                Framework.Update += Tick;
+                
                 _initialized = true;
             }
             catch (Exception ex)
@@ -326,26 +333,45 @@ namespace AutomarketPro
             }
         }
         
+        private string? _lastTickError;
+        
+        /// <summary>
+        /// Runs every frame: while automation is running, clicks through retainer Talk dialogs.
+        /// </summary>
         private unsafe void Tick(IFramework framework)
         {
             try
             {
-                if (Automation != null && Automation.Running
+                if (Automation != null && Automation.InteractingWithRetainers
                     && ECommons.GenericHelpers.TryGetAddonByName<FFXIVClientStructs.FFXIV.Component.GUI.AtkUnitBase>("Talk", out var talkAddon)
+                    && talkAddon != null
                     && talkAddon->IsVisible
                     && ECommons.GenericHelpers.IsAddonReady(talkAddon))
                 {
-                    var talkMaster = new ECommons.UIHelpers.AddonMasterImplementations.AddonMaster.Talk((nint)talkAddon);
-                    talkMaster.Click();
+                    new ECommons.UIHelpers.AddonMasterImplementations.AddonMaster.Talk((nint)talkAddon).Click();
+                }
+                _lastTickError = null;
+            }
+            catch (Exception ex)
+            {
+                // Log each distinct failure once instead of every frame
+                if (ex.Message != _lastTickError)
+                {
+                    _lastTickError = ex.Message;
+                    LogError("[AutoMarket] Error auto-advancing Talk dialog", ex);
                 }
             }
-            catch (System.AccessViolationException) { }
-            catch { }
         }
         
         public void Dispose()
         {
-            ECommonsMain.Dispose();
+            // 1. Stop new work and cancel running work first, while every service is still alive.
+            //    We don't wait for cycles to finish: Dispose usually runs on the framework thread, which
+            //    those cycles need in order to progress. Instead their framework-thread steps check
+            //    IsDisposing and do nothing.
+            IsDisposing = true;
+            Automation?.Dispose();
+            Scanner?.Dispose();
             
             if (Framework != null)
             {
@@ -369,9 +395,10 @@ namespace AutomarketPro
                     _commandManager.RemoveHandler(CommandName);
             }
             
-            Automation?.Dispose();
-            Scanner?.Dispose();
             MainWindow?.Dispose();
+            
+            // 2. ECommons last: the steps above (and any in-flight framework callbacks) may still use it.
+            ECommonsMain.Dispose();
         }
         
         private void OnCommand(string command, string args)
@@ -406,8 +433,7 @@ namespace AutomarketPro
                     MainWindow.ShowSettingsTab = true;
                     break;
                 default:
-                    PluginLog?.Warning($"[AutoMarket] Unknown command: {subCommand}");
-                    PluginLog?.Info("[AutoMarket] Available: start, stop, pause, summary, config");
+                    PrintChat($"[AutoMarket] Unknown command '{subCommand}'. Available: start, stop, pause, summary, config");
                     break;
             }
         }
@@ -415,11 +441,8 @@ namespace AutomarketPro
         private void ShowSummary()
         {
             var summary = Automation.GetLastRunSummary();
-            PluginLog?.Info("[AutoMarket] Last Run Summary:");
-            PluginLog?.Info($"  Total items processed: {summary.TotalItems}");
-            PluginLog?.Info($"  Items listed on MB: {summary.ItemsListed}");
-            PluginLog?.Info($"  Items vendored: {summary.ItemsVendored}");
-            PluginLog?.Info($"  Estimated revenue: {summary.EstimatedRevenue:N0} gil");
+            PrintChat($"[AutoMarket] Last run: {summary.ItemsListed} item(s) listed, {summary.ItemsVendored} vendored "
+                + $"({summary.TotalItems} total), estimated revenue {summary.EstimatedRevenue:N0} gil.");
         }
         
         private void DrawUI()

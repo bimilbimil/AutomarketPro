@@ -1,4 +1,5 @@
 using System;
+using AutomarketPro.Core;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -35,37 +36,33 @@ namespace AutomarketPro.UI
         // Helper method to log to both debug tab and dalamud.log
         public void Log(string message)
         {
-            if (!Plugin?.Configuration?.DebugLogsEnabled ?? false)
+            if (!Plugin.Configuration?.DebugLogsEnabled ?? false)
                 return;
                 
             DebugLog(message);
-            Plugin?.PluginLog?.Info(message);
+            Plugin.PluginLog?.Info(message);
         }
         
+        // Errors and warnings always reach dalamud.log so failures can be diagnosed without debug mode.
+        // The Debug tab (DebugLog) and routine Info messages remain gated on DebugLogsEnabled.
         public void LogError(string message, Exception? ex = null)
         {
-            if (!Plugin?.Configuration?.DebugLogsEnabled ?? false)
-                return;
-                
             DebugLog($"[ERROR] {message}");
             if (ex != null)
-                Plugin?.PluginLog?.Error(ex, message);
+                Plugin.PluginLog?.Error(ex, message);
             else
-                Plugin?.PluginLog?.Error(message);
+                Plugin.PluginLog?.Error(message);
         }
         
         public void LogWarning(string message)
         {
-            if (!Plugin?.Configuration?.DebugLogsEnabled ?? false)
-                return;
-                
             DebugLog($"[WARN] {message}");
-            Plugin?.PluginLog?.Warning(message);
+            Plugin.PluginLog?.Warning(message);
         }
         
         public void DebugLog(string message)
         {
-            if (!Plugin?.Configuration?.DebugLogsEnabled ?? false)
+            if (!Plugin.Configuration?.DebugLogsEnabled ?? false)
                 return;
                 
             try
@@ -174,6 +171,17 @@ namespace AutomarketPro.UI
         
         // Safe ImGui text helpers - use TextUnformatted like SamplePlugin does
         // TextUnformatted is safer for dynamic/interpolated strings
+        /// <summary>
+        /// DragInt that also clamps typed input: ImGui only enforces min/max while dragging, so a
+        /// Ctrl+click entry could otherwise store e.g. a negative delay.
+        /// </summary>
+        private static bool DragIntClamped(string label, ref int value, float speed, (int Min, int Max) range)
+        {
+            bool changed = ImGui.DragInt(label, ref value, speed, range.Min, range.Max);
+            value = Math.Clamp(value, range.Min, range.Max);
+            return changed;
+        }
+
         private static void SafeText(string? text)
         {
             if (string.IsNullOrEmpty(text))
@@ -241,7 +249,7 @@ namespace AutomarketPro.UI
             Size = new Vector2(800, 600);
             SizeCondition = Dalamud.Bindings.ImGui.ImGuiCond.FirstUseEver;
             
-            Automation.StatusUpdate += (status) => AutomationStatus = string.IsNullOrEmpty(status) ? "Ready" : status;
+            Automation.StatusUpdate += OnStatusUpdate;
             
             SizeConstraints = new WindowSizeConstraints
             {
@@ -250,12 +258,21 @@ namespace AutomarketPro.UI
             };
         }
         
+        // The DLL is stamped with the manifest's AssemblyVersion at build time. Shown in full
+        // (e.g. 1.5.0.0) to match the version Dalamud's plugin installer displays.
+        private static readonly string VersionLabel =
+            typeof(MainWindow).Assembly.GetName().Version is { } v ? $"v{v}" : "";
+
+        private void OnStatusUpdate(string status) => AutomationStatus = string.IsNullOrEmpty(status) ? "Ready" : status;
+
         public override void Draw()
         {
+            FlushSettingsIfQuiet();
+
             // Step 1: Basic header (working)
             ImGui.TextUnformatted("AutoMarket Pro - Automated Market Board & Vendor Sales");
             ImGui.SameLine();
-            ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1), "v1.0");
+            ImGui.TextColored(new Vector4(0.5f, 0.5f, 0.5f, 1), VersionLabel);
             ImGui.Separator();
             
             // Step 2: Restore DrawControlBar (with try-catch for safety)
@@ -266,7 +283,7 @@ namespace AutomarketPro.UI
             catch (Exception ex)
             {
                 ImGui.TextUnformatted($"Error in ControlBar: {ex?.Message ?? "Unknown"}");
-                if (Plugin?.PluginLog != null)
+                if (Plugin.PluginLog != null)
                     Plugin.PluginLog.Error(ex, "DrawControlBar error");
             }
             
@@ -366,8 +383,8 @@ namespace AutomarketPro.UI
                     return;
                 }
                 
-                // Quick action buttons
-                if (!Automation.Running)
+                // Quick action buttons (Stop is shown during a standalone scan too)
+                if (!Automation.Running && !Scanner.Scanning)
                 {
                     if (ImGui.Button("[>] Start Full Cycle", new Vector2(130, 25)))
                     {
@@ -415,29 +432,17 @@ namespace AutomarketPro.UI
                     if (ImGui.Button("[X] Stop", new Vector2(130, 25)))
                     {
                         Automation.StopAutomation();
-                        Scanner.StopScanning();
                     }
                     
-                    ImGui.SameLine();
-                    if (ImGui.Button("[S] Scan Only", new Vector2(100, 25)))
+                    if (Automation.Running)
                     {
-                        // Log button click immediately
-                        Log("[AutoMarket] [SCAN] Button clicked - starting scan...");
-                        
-                        // Run scan in background - catch and log any errors
-                        _ = Task.Run(async () =>
+                        ImGui.SameLine();
+                        if (ImGui.Button(Automation.Paused ? "[>] Resume" : "[||] Pause", new Vector2(90, 25)))
                         {
-                            try
-                            {
-                                Log("[AutoMarket] [SCAN] Task.Run lambda started");
-                                var result = await Scanner.StartScanning();
-                                Log($"[AutoMarket] [SCAN] StartScanning() returned: {result}");
-                            }
-                            catch (Exception ex)
-                            {
-                                LogError("[AutoMarket] Scan button error", ex);
-                            }
-                        });
+                            Automation.PauseAutomation();
+                        }
+                        if (ImGui.IsItemHovered())
+                            ImGui.SetTooltip("Pauses at the next safe point (between items or retainers)");
                     }
                 }
             
@@ -452,7 +457,10 @@ namespace AutomarketPro.UI
             }
             else if (Automation.Running)
             {
-                ImGui.TextColored(new Vector4(0, 1, 0, 1), "[>] Running");
+                if (Automation.Paused)
+                    ImGui.TextColored(new Vector4(1, 0.8f, 0, 1), "[||] Paused");
+                else
+                    ImGui.TextColored(new Vector4(0, 1, 0, 1), "[>] Running");
                 
                 ImGui.SameLine();
                 var safeStatus = string.IsNullOrEmpty(AutomationStatus) ? "Ready" : AutomationStatus;
@@ -556,14 +564,14 @@ namespace AutomarketPro.UI
                 }
                 
                 // Display current world at the top
-                var worldName = Scanner.CurrentWorldName;
+                var worldName = Scanner.HomeWorldName;
                 if (string.IsNullOrEmpty(worldName))
                 {
-                    SafeTextColored(new Vector4(0.8f, 0.8f, 0.2f, 1), "Current World: Loading...");
+                    SafeTextColored(new Vector4(0.8f, 0.8f, 0.2f, 1), "Home World: Loading...");
                 }
                 else
                 {
-                    SafeText($"Current World: {worldName}");
+                    SafeText($"Home World: {worldName} (prices compared on this server only)");
                 }
                 
                 ImGui.Separator();
@@ -637,7 +645,9 @@ namespace AutomarketPro.UI
                             ImGui.Text("0");
                         
                         ImGui.TableSetColumnIndex(8);
-                        if (item.IsProfitable)
+                        if (item.PriceFetchFailed)
+                            ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1), "→ Skip (no price)");
+                        else if (item.IsProfitable)
                             ImGui.TextColored(new Vector4(0, 1, 0, 1), "→ List on MB");
                         else
                             ImGui.TextColored(new Vector4(1, 0.5f, 0, 1), "→ Vendor");
@@ -653,6 +663,47 @@ namespace AutomarketPro.UI
             }
         }
         
+        // Settings auto-save: changes are detected by comparing a snapshot of the config each frame,
+        // and written after a short quiet period so dragging a slider doesn't save every frame.
+        private string? settingsSnapshot;
+        private DateTime settingsChangedAt;
+        private bool settingsDirty;
+        private const double SettingsSaveDelaySeconds = 0.75;
+
+        private void TrackSettingsChanges()
+        {
+            var snapshot = Newtonsoft.Json.JsonConvert.SerializeObject(Plugin.Configuration);
+            if (settingsSnapshot != null && snapshot != settingsSnapshot)
+            {
+                settingsDirty = true;
+                settingsChangedAt = DateTime.Now;
+            }
+            settingsSnapshot = snapshot;
+
+            FlushSettingsIfQuiet();
+        }
+
+        // Called from Draw() as well, so a pending save still happens after switching tabs
+        private void FlushSettingsIfQuiet()
+        {
+            if (settingsDirty && (DateTime.Now - settingsChangedAt).TotalSeconds >= SettingsSaveDelaySeconds)
+                SaveSettingsNow();
+        }
+
+        private void SaveSettingsNow()
+        {
+            if (!settingsDirty) return;
+            Plugin.Configuration.Save();
+            settingsDirty = false;
+            Log("[AutoMarket] Settings saved");
+        }
+
+        public override void OnClose()
+        {
+            SaveSettingsNow();
+            base.OnClose();
+        }
+
         private void DrawSettingsTab()
         {
             try
@@ -667,28 +718,24 @@ namespace AutomarketPro.UI
                     ImGui.Separator();
 
                     var undercutAmount = config.UndercutAmount;
-                    if (ImGui.DragInt("Undercut Amount", ref undercutAmount, 1, 0, 10000))
+                    if (DragIntClamped("Undercut Amount", ref undercutAmount, 1, Configuration.UndercutRange))
                         config.UndercutAmount = undercutAmount;
 
                     var outlierThreshold = config.OutlierThresholdPercent;
-                    if (ImGui.DragInt("Outlier Price Threshold (%)", ref outlierThreshold, 1, 0, 100))
+                    if (DragIntClamped("Outlier Price Threshold (%)", ref outlierThreshold, 1, Configuration.OutlierRange))
                         config.OutlierThresholdPercent = outlierThreshold;
                     if (ImGui.IsItemHovered())
                         ImGui.SetTooltip("If the cheapest listing is below this % of the next cheapest, it is treated as\nan outlier and skipped. Set to 0 to always undercut the absolute lowest price.");
 
                     var minProfitThreshold = config.MinProfitThreshold;
-                    if (ImGui.DragInt("Min Profit Threshold", ref minProfitThreshold, 1, 0, 100000))
+                    if (DragIntClamped("Min Profit Threshold", ref minProfitThreshold, 1, Configuration.MinProfitRange))
                         config.MinProfitThreshold = minProfitThreshold;
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Minimum gil per item that listing must earn over the vendor price.\nItems below it are vendored instead, however many you have.");
 
                     var autoUndercut = config.AutoUndercut;
                     if (ImGui.Checkbox("Auto-undercut lowest price", ref autoUndercut))
                         config.AutoUndercut = autoUndercut;
-
-                    var dataCenterScan = config.DataCenterScan;
-                    if (ImGui.Checkbox("Data Center Scan", ref dataCenterScan))
-                        config.DataCenterScan = dataCenterScan;
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip("When enabled, scans the entire data center for lowest prices instead of just your world");
 
                     var manageListedItems = config.ManageListedItems;
                     if (ImGui.Checkbox("Manage Listed Items", ref manageListedItems))
@@ -721,13 +768,13 @@ namespace AutomarketPro.UI
                         ImGui.SetTooltip("Vendor ALL items, even profitable ones");
 
                     var actionDelay = config.ActionDelay;
-                    if (ImGui.DragInt("Action Delay (ms)", ref actionDelay, 10, 100, 5000))
+                    if (DragIntClamped("Action Delay (ms)", ref actionDelay, 10, Configuration.ActionDelayRange))
                         config.ActionDelay = actionDelay;
                     if (ImGui.IsItemHovered())
                         ImGui.SetTooltip("Delay between automation actions");
 
                     var retainerDelay = config.RetainerDelay;
-                    if (ImGui.DragInt("Retainer Delay (ms)", ref retainerDelay, 10, 500, 10000))
+                    if (DragIntClamped("Retainer Delay (ms)", ref retainerDelay, 10, Configuration.RetainerDelayRange))
                         config.RetainerDelay = retainerDelay;
                     if (ImGui.IsItemHovered())
                         ImGui.SetTooltip("Delay between switching retainers");
@@ -762,7 +809,7 @@ namespace AutomarketPro.UI
                     {
                         ImGui.Indent();
                         var minDelay = config.AutoRepriceMinDelayMinutes;
-                        if (ImGui.DragInt("Min Delay (minutes)##repriceMin", ref minDelay, 1, 1, 60))
+                        if (DragIntClamped("Min Delay (minutes)##repriceMin", ref minDelay, 1, Configuration.RepriceDelayRange))
                         {
                             config.AutoRepriceMinDelayMinutes = minDelay;
                             if (config.AutoRepriceMaxDelayMinutes < minDelay)
@@ -770,7 +817,7 @@ namespace AutomarketPro.UI
                         }
 
                         var maxDelay = config.AutoRepriceMaxDelayMinutes;
-                        if (ImGui.DragInt("Max Delay (minutes)##repriceMax", ref maxDelay, 1, 1, 60))
+                        if (DragIntClamped("Max Delay (minutes)##repriceMax", ref maxDelay, 1, Configuration.RepriceDelayRange))
                         {
                             config.AutoRepriceMaxDelayMinutes = maxDelay;
                             if (config.AutoRepriceMinDelayMinutes > maxDelay)
@@ -805,32 +852,29 @@ namespace AutomarketPro.UI
                     ImGui.TextUnformatted("Exclude retainers from clearing (checked = skip):");
                     ImGui.Spacing();
 
-                    if (ImGui.BeginTable("ClearRetainerTable", 2, ImGuiTableFlags.None))
+                    // Shown in RetainerList order; stored by retainer ID so a reorder doesn't move exclusions
+                    var retainers = Automation.GetRetainers();
+                    if (retainers.Count == 0)
+                    {
+                        ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1), "Use a summoning bell once this session to load your retainers.");
+                    }
+                    else if (ImGui.BeginTable("ClearRetainerTable", 2, ImGuiTableFlags.None))
                     {
                         ImGui.TableSetupColumn("Col1", ImGuiTableColumnFlags.WidthStretch);
                         ImGui.TableSetupColumn("Col2", ImGuiTableColumnFlags.WidthStretch);
 
-                        for (int row = 0; row < 5; row++)
+                        for (int index = 0; index < retainers.Count; index++)
                         {
-                            ImGui.TableNextRow();
+                            if (index % 2 == 0) ImGui.TableNextRow();
+                            ImGui.TableSetColumnIndex(index % 2);
 
-                            ImGui.TableSetColumnIndex(0);
-                            int leftIndex = row;
-                            bool leftExcluded = config.ClearExcludedRetainers.Contains(leftIndex);
-                            if (ImGui.Checkbox($"Retainer {leftIndex + 1}##clearExclude{leftIndex}", ref leftExcluded))
+                            var retainer = retainers[index];
+                            string label = string.IsNullOrEmpty(retainer.Name) ? $"Retainer {index + 1}" : $"{index + 1}. {retainer.Name}";
+                            bool excluded = config.ClearExcludedRetainerIds.Contains(retainer.Id);
+                            if (ImGui.Checkbox($"{label}##clearExclude{retainer.Id}", ref excluded))
                             {
-                                if (leftExcluded) config.ClearExcludedRetainers.Add(leftIndex);
-                                else config.ClearExcludedRetainers.Remove(leftIndex);
-                                config.Save();
-                            }
-
-                            ImGui.TableSetColumnIndex(1);
-                            int rightIndex = row + 5;
-                            bool rightExcluded = config.ClearExcludedRetainers.Contains(rightIndex);
-                            if (ImGui.Checkbox($"Retainer {rightIndex + 1}##clearExclude{rightIndex}", ref rightExcluded))
-                            {
-                                if (rightExcluded) config.ClearExcludedRetainers.Add(rightIndex);
-                                else config.ClearExcludedRetainers.Remove(rightIndex);
+                                if (excluded) config.ClearExcludedRetainerIds.Add(retainer.Id);
+                                else config.ClearExcludedRetainerIds.Remove(retainer.Id);
                                 config.Save();
                             }
                         }
@@ -850,18 +894,17 @@ namespace AutomarketPro.UI
 
                     ImGui.Separator();
 
-                    if (ImGui.Button("Save Settings", new Vector2(120, 30)))
-                    {
-                        config.Save();
-                        Log("[AutoMarket] Settings saved!");
-                    }
-
-                    ImGui.SameLine();
                     if (ImGui.Button("Reset to Defaults", new Vector2(140, 30)))
                     {
                         config.ResetToDefaults();
                         config.Save();
                     }
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Resets every setting on this tab. Your Ignore list is kept.");
+                    ImGui.SameLine();
+                    ImGui.TextColored(new Vector4(0.6f, 0.6f, 0.6f, 1), settingsDirty ? "Saving..." : "Settings save automatically");
+
+                    TrackSettingsChanges();
 
                     ImGui.EndChild();
                     ImGui.Spacing();
@@ -881,6 +924,7 @@ namespace AutomarketPro.UI
             public string ItemName { get; set; } = "";
             public bool IsHQ { get; set; }
             public int Quantity { get; set; }
+            public bool VendorOnly { get; set; }
         }
         
         /// <summary>
@@ -907,7 +951,7 @@ namespace AutomarketPro.UI
             // Check if we're logged in (use fallback to Svc.ClientState if Plugin.ClientState is null)
             // ClientState can be null during transitions, so we check both
             bool isLoggedIn = false;
-            if (Plugin?.ClientState != null)
+            if (Plugin.ClientState != null)
             {
                 isLoggedIn = Plugin.ClientState.IsLoggedIn;
             }
@@ -930,9 +974,7 @@ namespace AutomarketPro.UI
                     var inventoryManager = GetInventoryManagerSafe();
                     if (inventoryManager == null) return;
                     
-#pragma warning disable CS8602
                     if (Plugin.DataManager == null) return;
-#pragma warning restore CS8602
                     
                     var itemSheet = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Item>();
                     if (itemSheet == null) return;
@@ -940,9 +982,7 @@ namespace AutomarketPro.UI
                     var itemsDict = new Dictionary<uint, IgnoreItemInfo>();
                     
                     // Scan all 4 inventory bags
-                    var bagTypes = new[] { InventoryType.Inventory1, InventoryType.Inventory2, InventoryType.Inventory3, InventoryType.Inventory4 };
-                    
-                    foreach (var bagType in bagTypes)
+                    foreach (var bagType in AutomarketPro.Automation.GameInventory.PlayerBags)
                     {
                         var container = inventoryManager->GetInventoryContainer(bagType);
                         if (container == null) continue;
@@ -955,8 +995,9 @@ namespace AutomarketPro.UI
                             var itemRow = itemSheet.GetRow(slot->ItemId);
                             if (itemRow.RowId == 0) continue;
                             
-                            // Only include tradeable items
-                            if (itemRow.IsUntradable || itemRow.ItemSearchCategory.RowId == 0) continue;
+                            // Match the scan: every tradable item, including vendor-only ones the market
+                            // board won't take (the scan vendors those, so they must be ignorable too)
+                            if (itemRow.IsUntradable) continue;
                             
                             // Note: We show all items in the ignore tab, even if they're already ignored
                             // This allows users to uncheck items to remove them from ignore list
@@ -972,7 +1013,8 @@ namespace AutomarketPro.UI
                                     ItemId = itemId,
                                     ItemName = itemRow.Name.ToString(),
                                     IsHQ = isHQ,
-                                    Quantity = slot->Quantity
+                                    Quantity = slot->Quantity,
+                                    VendorOnly = itemRow.ItemSearchCategory.RowId == 0
                                 };
                             }
                             else
@@ -1018,21 +1060,7 @@ namespace AutomarketPro.UI
                 // Trigger scan if needed (non-blocking)
                 if (shouldScan && !isScanning)
                 {
-                    // Run on framework thread to avoid race conditions
-                    _ = Task.Run(async () =>
-                    {
-                        await Plugin.Framework.RunOnFrameworkThread(() =>
-                        {
-                            try
-                            {
-                                ScanInventoryForIgnoreTab();
-                            }
-                            catch (Exception ex)
-                            {
-                                LogError("[AutoMarket] Error scanning inventory for Ignore tab", ex);
-                            }
-                        });
-                    });
+                    ScanInventoryForIgnoreTab(); // Draw runs on the framework thread
                 }
                 
                 // Manual refresh button
@@ -1041,21 +1069,7 @@ namespace AutomarketPro.UI
                     if (!isScanning)
                     {
                         LastIgnoreTabScan = DateTime.MinValue;
-                        // Run on framework thread to avoid race conditions
-                        _ = Task.Run(async () =>
-                        {
-                            await Plugin.Framework.RunOnFrameworkThread(() =>
-                            {
-                                try
-                                {
-                                    ScanInventoryForIgnoreTab();
-                                }
-                                catch (Exception ex)
-                                {
-                                    LogError("[AutoMarket] Error scanning inventory for Ignore tab", ex);
-                                }
-                            });
-                        });
+                        ScanInventoryForIgnoreTab();
                     }
                 }
                 
@@ -1142,6 +1156,13 @@ namespace AutomarketPro.UI
                         
                         ImGui.TableSetColumnIndex(1);
                         SafeText(item.ItemName);
+                        if (item.VendorOnly)
+                        {
+                            ImGui.SameLine();
+                            ImGui.TextColored(new Vector4(1, 0.5f, 0, 1), "(vendor only)");
+                            if (ImGui.IsItemHovered())
+                                ImGui.SetTooltip("Can't be listed on the market board - automation will vendor it unless ignored");
+                        }
                         
                         ImGui.TableSetColumnIndex(2);
                         if (item.IsHQ)
@@ -1163,7 +1184,8 @@ namespace AutomarketPro.UI
         
         public void Dispose()
         {
-            Automation.StatusUpdate -= (status) => AutomationStatus = status;
+            SaveSettingsNow();
+            Automation.StatusUpdate -= OnStatusUpdate;
         }
     }
 }

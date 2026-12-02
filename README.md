@@ -38,6 +38,7 @@ Automates inventory scanning, marketboard listing, vendor selling, retainer clea
 2. Extract into your Dalamud plugins directory:
    - **Windows (XIVLauncher)**: `%APPDATA%\XIVLauncher\addon\Hooks\dev\plugins`
    - **macOS (XIV on Mac)**: `~/Library/Application Support/XIV on Mac/dalamud/Hooks/dev/plugins`
+   - **Linux (XIVLauncher.Core)**: any folder added as a dev plugin location in Dalamud's settings
 3. Reload Dalamud or restart the game
 
 ### Method 3: Build from Source
@@ -115,7 +116,6 @@ All settings live in the **Settings** tab.
 - **Outlier Price Threshold (%)**: If the cheapest listing is below this percentage of the next cheapest, it is treated as an outlier and skipped. Set to 0 to always undercut the absolute lowest price (default: 50%)
 - **Min Profit Threshold**: Minimum profit over vendor price required to list on MB (default: 100 gil)
 - **Auto-undercut**: Automatically undercut the lowest market price when listing
-- **Data Center Scan**: Fetch prices from the entire data center instead of your home world only
 - **Manage Listed Items**: Adjust prices on already-listed retainer items to stay competitive before listing new ones
 
 ### Automation Settings

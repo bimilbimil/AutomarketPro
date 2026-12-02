@@ -21,35 +21,26 @@ namespace AutomarketPro.Automation
         public RetainerInteraction(AutomarketProPlugin plugin) : base(plugin) { }
 
         /// <summary>
-        /// Safely gets RetainerManager with retry logic (up to 5 attempts).
-        /// Returns null if all attempts fail.
+        /// Gets RetainerManager. Framework thread only.
         /// </summary>
         private unsafe RetainerManager* GetRetainerManagerSafe()
         {
-            for (int attempt = 0; attempt < 5; attempt++)
-            {
-                try
-                {
-                    var manager = RetainerManager.Instance();
-                    if (manager != null)
-                    {
-                        return manager;
-                    }
-                }
-                catch
-                {
-                    // Continue to next attempt
-                }
-                
-                if (attempt < 4)
-                {
-                    System.Threading.Thread.Sleep(10); // Small delay between attempts
-                }
-            }
-            return null;
+            AssertFrameworkThread(nameof(GetRetainerManagerSafe));
+            try { return RetainerManager.Instance(); }
+            catch { return null; }
         }
 
-        public unsafe int GetRetainerCount()
+        /// <summary>
+        /// Number of valid retainers. Safe to call from any thread: the read is marshalled to the framework thread.
+        /// </summary>
+        public int GetRetainerCount() => RunOnFrameworkThreadSync(GetRetainerCountCore, 0);
+
+        /// <summary>
+        /// Current market listing count for a retainer. Safe to call from any thread.
+        /// </summary>
+        public int GetRetainerMarketItemCount(int retainerIndex) => RunOnFrameworkThreadSync(() => GetRetainerMarketItemCountCore(retainerIndex), 0);
+
+        private unsafe int GetRetainerCountCore()
         {
             try
             {
@@ -57,7 +48,7 @@ namespace AutomarketPro.Automation
                 var retainerManager = GetRetainerManagerSafe();
                 if (retainerManager == null)
                 {
-                    LogError?.Invoke("[AutoMarket] RetainerManager is null after retries", null);
+                    LogError?.Invoke("[AutoMarket] RetainerManager is null", null);
                     return 0;
                 }
                 
@@ -107,54 +98,30 @@ namespace AutomarketPro.Automation
         /// Gets the current number of items listed on the market board for a specific retainer.
         /// Uses RetainerManager.MarketItemCount.
         /// </summary>
-        public unsafe int GetRetainerMarketItemCount(int retainerIndex)
+        private unsafe int GetRetainerMarketItemCountCore(int retainerIndex)
         {
-            try
+            // retainerIndex is the RetainerList row, i.e. display order
+            var retainer = GetRetainerByDisplayIndex(retainerIndex);
+            if (retainer == null)
             {
-                var retainerManager = GetRetainerManagerSafe();
-                if (retainerManager == null)
-                {
-                    LogError?.Invoke("[AutoMarket] RetainerManager is null after retries", null);
-                    return 0;
-                }
-                
-                // Find the retainer by index (matching the order we use in OpenAndSelectRetainer)
-                int validRetainerIndex = 0;
-                for (int i = 0; i < retainerManager->Retainers.Length; i++)
-                {
-                    var retainer = retainerManager->Retainers[i];
-                    if (retainer.RetainerId != 0 && retainer.Name[0] != 0)
-                    {
-                        if (validRetainerIndex == retainerIndex)
-                        {
-                            int count = retainer.MarketItemCount;
-                            Log?.Invoke($"[AutoMarket] Retainer {retainerIndex} has {count} items currently listed on market board");
-                            return count;
-                        }
-                        validRetainerIndex++;
-                    }
-                }
-                
-                LogError?.Invoke($"[AutoMarket] Could not find retainer at index {retainerIndex}", null);
+                LogError?.Invoke($"[AutoMarket] Could not find retainer at list position {retainerIndex}", null);
                 return 0;
             }
-            catch (Exception ex)
-            {
-                LogError?.Invoke($"[AutoMarket] Error getting retainer market item count: {ex.Message}", ex);
-                return 0;
-            }
+            int count = retainer->MarketItemCount;
+            Log?.Invoke($"[AutoMarket] Retainer {retainerIndex} has {count} items currently listed on market board");
+            return count;
         }
         
+        /// <summary>
+        /// The player's retainers in RetainerList (display) order. Safe to call from any thread.
+        /// </summary>
+        public List<GameRetainers.Info> GetRetainers()
+            => RunOnFrameworkThreadSync(GameRetainers.InDisplayOrder, new List<GameRetainers.Info>());
+
         public async Task<bool> OpenAndSelectRetainer(int retainerIndex, CancellationToken token)
         {
             try
             {
-                if (Plugin == null)
-                {
-                    LogError?.Invoke("[AutoMarket] Plugin is null!", null);
-                    return false;
-                }
-                
                 await Task.Delay(66, token);
                 
                 bool eventSent = false;
@@ -167,8 +134,7 @@ namespace AutomarketPro.Automation
                     {
                         try
                         {
-                            if (!ECommons.GenericHelpers.TryGetAddonByName<FFXIVClientStructs.FFXIV.Component.GUI.AtkUnitBase>("RetainerList", out var addon)
-                                || !ECommons.GenericHelpers.IsAddonReady(addon))
+                            if (!TryGetReadyAddon("RetainerList", out var addon))
                             {
                                 LogError?.Invoke("[AutoMarket] RetainerList addon not found or not ready", null);
                                 return false;
@@ -187,11 +153,6 @@ namespace AutomarketPro.Automation
                             addon->FireCallback(4, v);
                             Log?.Invoke($"[AutoMarket] Successfully used FireCallback for retainer {retainerIndex}");
                             return true;
-                        }
-                        catch (System.AccessViolationException ex)
-                        {
-                            LogError?.Invoke("Access violation in FireCallback", ex);
-                            return false;
                         }
                         catch (Exception ex)
                         {
@@ -230,23 +191,8 @@ namespace AutomarketPro.Automation
                     {
                         bool selectStringFoundCheck = await RunOnFrameworkThreadAsync(() =>
                         {
-                            unsafe
-                            {
-                                try
-                                {
-                                    if (ECommons.GenericHelpers.TryGetAddonByName<FFXIVClientStructs.FFXIV.Component.GUI.AtkUnitBase>("SelectString", out var selectStringAddon)
-                                        && selectStringAddon != null
-                                        && ECommons.GenericHelpers.IsAddonReady(selectStringAddon))
-                                    {
-                                        Log?.Invoke("[AutoMarket] Found SelectString");
-                                        return true;
-                                    }
-                                    return false;
-                                }
-                                catch (System.AccessViolationException) { return false; }
-                                catch { return false; }
-                            }
-                        });
+                            unsafe { return TryGetReadyAddon("SelectString", out _); }
+                        }, false);
 
                         if (selectStringFoundCheck)
                         {
@@ -281,34 +227,17 @@ namespace AutomarketPro.Automation
                     {
                         try
                         {
-                            // Re-validate SelectString addon before accessing
-                            if (!ECommons.GenericHelpers.TryGetAddonByName<AddonSelectString>("SelectString", out var addon))
+                            if (!TryGetReadyAddon<AddonSelectString>("SelectString", out var addon))
                             {
-                                LogError?.Invoke("[AutoMarket] SelectString addon not found", null);
+                                LogError?.Invoke("[AutoMarket] SelectString addon not found or not ready", null);
                                 return false;
                             }
-                            
-                            if (addon == null)
-                            {
-                                return false;
-                            }
-                            
                             var atkUnitBasePtr = (FFXIVClientStructs.FFXIV.Component.GUI.AtkUnitBase*)addon;
-                            if (atkUnitBasePtr == null || !ECommons.GenericHelpers.IsAddonReady(atkUnitBasePtr))
-                            {
-                                LogError?.Invoke("[AutoMarket] SelectString addon not ready", null);
-                                return false;
-                            }
                             
                             ECommons.UIHelpers.AddonMasterImplementations.AddonMaster.SelectString? selectString = null;
                             try
                             {
                                 selectString = new ECommons.UIHelpers.AddonMasterImplementations.AddonMaster.SelectString(addon);
-                            }
-                            catch (System.AccessViolationException ex)
-                            {
-                                LogError?.Invoke("Access violation creating SelectString wrapper", ex);
-                                return false;
                             }
                             catch (Exception ex)
                             {
@@ -331,7 +260,7 @@ namespace AutomarketPro.Automation
                             
                             try
                             {
-                                if (Plugin?.DataManager != null)
+                                if (Plugin.DataManager != null)
                                 {
                                     var addonSheet = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Addon>();
                                     if (addonSheet != null)
@@ -367,11 +296,6 @@ namespace AutomarketPro.Automation
                                     {
                                         entryText = entry.Text;
                                     }
-                                    catch (System.AccessViolationException)
-                                    {
-                                        // Text node is invalid, skip this entry
-                                        continue;
-                                    }
                                     catch (Exception)
                                     {
                                         // Error accessing text, skip this entry
@@ -390,11 +314,6 @@ namespace AutomarketPro.Automation
                                         foundEntryText = entryText;
                                         break;
                                     }
-                                }
-                                catch (System.AccessViolationException)
-                                {
-                                    // Access violation accessing entry, skip it
-                                    continue;
                                 }
                                 catch (Exception ex)
                                 {
@@ -431,21 +350,11 @@ namespace AutomarketPro.Automation
                                 Log?.Invoke($"[AutoMarket] Selected '{foundEntryText}' from SelectString");
                                 return true;
                             }
-                            catch (System.AccessViolationException ex)
-                            {
-                                LogError?.Invoke("Access violation clicking SelectString", ex);
-                                return false;
-                            }
                             catch (Exception ex)
                             {
                                 LogError?.Invoke($"Error clicking SelectString: {ex.Message}", ex);
                                 return false;
                             }
-                        }
-                        catch (System.AccessViolationException ex)
-                        {
-                            LogError?.Invoke("Access violation in SelectString processing", ex);
-                            return false;
                         }
                         catch (Exception ex)
                         {
@@ -455,15 +364,23 @@ namespace AutomarketPro.Automation
                     }
                 });
                 
-                // Wait for callback to process (outside unsafe block)
                 if (!optionFound)
                 {
+                    // The retainer is open but stuck on its menu: back out so the next retainer can be selected
+                    await RunOnFrameworkThreadAsync(() =>
+                    {
+                        unsafe { if (TryGetReadyAddon("SelectString", out var menu)) menu->Close(true); }
+                    });
                     return false;
                 }
                 
                 await Task.Delay(100, token);
                 await Task.Delay(330, token);
                 return true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw; // Stop: the caller's cycle unwinds
             }
             catch (NullReferenceException nre)
             {
